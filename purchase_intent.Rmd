@@ -1,0 +1,314 @@
+---
+title: "Predicting purchases from online shopping sessions"
+author: "Darya Klincheva"
+subtitle: "Marketing analytics · MSc coursework in R"
+output:
+  html_document:
+    self_contained: true
+    theme: null
+    highlight: null
+    mathjax: null
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = TRUE, echo = TRUE, fig.align = "center",
+                      fig.width = 9, fig.height = 4, dpi = 144, out.width = "100%")
+# Keep the knitted report readable while making the code available at each step.
+source_hook <- knitr::knit_hooks$get("source")
+knitr::knit_hooks$set(source = function(x, options) {
+  paste0("\n\n<details><summary>View R code</summary>\n\n",
+         source_hook(x, options), "\n\n</details>\n\n")
+})
+library(caret)
+library(glmnet)
+library(ggplot2)
+
+comma <- function(n) format(n, big.mark = ",", trim = TRUE, scientific = FALSE)
+pct <- function(x, digits = 1) {
+  ifelse(is.na(x), "—", paste0(formatC(100 * x, digits = digits, format = "f"), "%"))
+}
+```
+
+How many purchases can a classifier identify when most visits end without a sale? I compared ordinary logistic regression with elastic net on a fixed test set, then checked how much the predictions depended on a transaction-related feature.
+
+## 1. Reconstruct the assignment sample
+
+The [UCI dataset](https://doi.org/10.24432/C5F88Q) records whether a session ended in a purchase. `Revenue` is a binary outcome. Each row contains 17 predictors, including time spent on product pages, referral traffic, visitor type and the month of the visit.
+
+```{r prepare-data}
+raw <- read.csv("online_shoppers_intention.csv", stringsAsFactors = FALSE)
+stopifnot(nrow(raw) == 12330L, ncol(raw) == 18L, !anyNA(raw))
+sessions <- unique(raw)
+row.names(sessions) <- NULL
+
+# Reproduce the category groupings in the original training and test files.
+pool_codes <- function(x, pooled) {
+  kept <- sort(setdiff(unique(x), pooled))
+  factor(ifelse(x %in% pooled, "Other", as.character(x)),
+         levels = c(as.character(kept), "Other"))
+}
+sessions$OperatingSystems <- pool_codes(sessions$OperatingSystems, c(5, 6, 7))
+sessions$Browser <- pool_codes(sessions$Browser, c(9, 11, 12))
+sessions$TrafficType <- pool_codes(sessions$TrafficType, c(12, 14, 16, 17, 18, 19))
+sessions$Month <- factor(sessions$Month,
+                         levels = c("Aug", "Dec", "Feb", "Jul", "June",
+                                    "Mar", "May", "Nov", "Oct", "Sep"))
+sessions$Region <- factor(sessions$Region, levels = 1:9)
+sessions$VisitorType <- factor(sessions$VisitorType,
+                               levels = c("New_Visitor", "Other", "Returning_Visitor"))
+sessions$Weekend <- factor(sessions$Weekend, levels = c(FALSE, TRUE))
+sessions$Revenue <- factor(sessions$Revenue, levels = c(FALSE, TRUE))
+stopifnot(nrow(sessions) == 12205L, !anyNA(sessions))
+
+# Keep row order fixed so that caret assigns the same training folds.
+set.seed(1, kind = "Mersenne-Twister", normal.kind = "Inversion", sample.kind = "Rejection")
+idx <- sample.int(nrow(sessions), size = floor(0.8 * nrow(sessions)))
+training <- sessions[idx, ]
+testing <- sessions[-idx, ]
+stopifnot(nrow(training) == 9764L, nrow(testing) == 2441L,
+          sum(training$Revenue == "TRUE") == 1546L,
+          sum(testing$Revenue == "TRUE") == 362L,
+          !any(rownames(training) %in% rownames(testing)))
+```
+
+Removing `r nrow(raw) - nrow(sessions)` exact duplicate rows left **`r comma(nrow(sessions))` sessions**. I grouped selected operating system, browser and traffic codes into an “Other” category and treated the remaining codes as categories. This reconstructs the assignment’s original 80/20 random split.
+
+```{r sample-table, echo=FALSE}
+sample_counts <- function(d) {
+  n <- sum(d$Revenue == "TRUE")
+  c(comma(nrow(d)), comma(n), comma(nrow(d) - n), pct(n / nrow(d)))
+}
+sizes <- rbind(sample_counts(training), sample_counts(testing))
+knitr::kable(cbind(c("Training", "Test"), sizes),
+             col.names = c("Sample", "Sessions", "Purchases", "No purchase", "Purchase rate"),
+             align = "lrrrr")
+```
+
+## 2. Fit and tune the models
+
+A simple benchmark predicts no purchase for every visit. The logistic regression uses all predictors. Elastic net also uses all predictors but penalises large coefficients and can shrink some of them to zero.
+
+```{r fit-logistic}
+baseline_pred <- factor(rep("FALSE", nrow(testing)), levels = levels(training$Revenue))
+logistic_model <- glm(Revenue ~ ., data = training, family = binomial())
+predict_purchase <- function(model, data) {
+  probability <- predict(model, newdata = data, type = "response")
+  factor(ifelse(probability > 0.5, "TRUE", "FALSE"), levels = c("FALSE", "TRUE"))
+}
+logistic_pred <- predict_purchase(logistic_model, testing)
+```
+
+I used ten-fold cross-validation on the training data to choose the elastic net mixing parameter (α) and penalty strength (λ). I compared 450 combinations by mean validation accuracy, keeping the original assignment’s selection rule.
+
+```{r fit-elastic}
+fit_control <- trainControl(method = "cv", number = 10, allowParallel = FALSE)
+elastic_grid <- expand.grid(alpha = seq(0.1, 0.9, by = 0.1),
+                            lambda = 10^seq(-6, 0, length.out = 50))
+set.seed(100)
+elastic_model <- caret::train(
+  Revenue ~ ., data = training, method = "glmnet", family = "binomial",
+  tuneGrid = elastic_grid, trControl = fit_control,
+  metric = "Accuracy", standardize = TRUE
+)
+elastic_pred <- predict(elastic_model, newdata = testing)
+cv <- elastic_model$results
+best <- elastic_model$bestTune
+tied <- sum(abs(cv$Accuracy - max(cv$Accuracy)) < 1e-12)
+```
+
+The selected pair was **α = `r best$alpha` and λ = `r formatC(best$lambda, format="f", digits=6)`**, with mean validation accuracy of `r pct(max(cv$Accuracy), 2)`. A total of `r tied` settings tied for the highest accuracy. The white circle marks the setting selected by `caret`.
+
+```{r tuning-figure, fig.alt="Heatmap showing the mean validation accuracy for each penalty and mixing parameter."}
+ggplot(cv, aes(log10(lambda), alpha)) +
+  geom_tile(aes(fill = 100 * Accuracy)) +
+  geom_point(data = best, shape = 1, size = 4.2, stroke = 1.15, colour = "white") +
+  scale_fill_gradientn(colours = c("#EBF1F4", "#A2D9D3", "#237E7E", "#125569"),
+                       name = "Accuracy (%)", guide = guide_colourbar(barheight = 6)) +
+  scale_x_continuous(breaks = -6:0, expand = c(0, 0)) +
+  scale_y_continuous(breaks = seq(.1, .9, .1), expand = c(0, 0)) +
+  labs(x = "Penalty strength (log10 lambda)", y = "Mixing parameter (alpha)",
+       title = "Validation accuracy across the tuning grid") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(), plot.title = element_text(face = "bold"),
+        axis.title = element_text(colour = "#344D61"), plot.margin = margin(8,15,8,10))
+```
+
+## 3. Evaluate the test predictions
+
+A predicted purchase is the positive class. Precision measures how many predicted purchases were correct. Recall, also called sensitivity, measures how many actual purchases the model detected. Specificity measures the share of actual non-purchases classified correctly.
+
+```{r metrics}
+score <- function(label, pred, truth) {
+  cm <- table(Predicted = pred, Actual = truth)
+  tp <- cm["TRUE", "TRUE"]
+  fp <- cm["TRUE", "FALSE"]
+  tn <- cm["FALSE", "FALSE"]
+  fn <- cm["FALSE", "TRUE"]
+  n <- sum(cm)
+  stopifnot(n == length(truth))
+  data.frame(
+    model = label, tp, fp, tn, fn,
+    accuracy = (tp + tn) / n, error_rate = (fp + fn) / n,
+    precision = if (tp + fp > 0) tp / (tp + fp) else NA_real_,
+    recall = tp / (tp + fn), specificity = tn / (tn + fp),
+    f1 = 2 * tp / (2 * tp + fp + fn)
+  )
+}
+truth <- testing$Revenue
+benchmark <- score("Always no purchase", baseline_pred, truth)
+logit <- score("Logistic regression", logistic_pred, truth)
+elastic <- score("Elastic net", elastic_pred, truth)
+comparison <- rbind(benchmark, logit, elastic)
+```
+
+```{r results-table, echo=FALSE}
+show_performance <- function(d) {
+  out <- data.frame(Model = d$model, Accuracy = pct(d$accuracy, 2),
+                    Precision = pct(d$precision), Recall = pct(d$recall),
+                    Specificity = pct(d$specificity), F1 = pct(d$f1))
+  knitr::kable(out, align = "lrrrrr")
+}
+show_performance(comparison)
+```
+
+The benchmark achieved `r pct(benchmark$accuracy, 2)` accuracy without identifying any purchases. Its precision is undefined because it predicted no positive cases.
+
+```{r outcomes, fig.width=10.5, fig.height=5.2, fig.alt="Elastic net accuracy, precision and recall with the denominator of each measure."}
+# Each bar has its own denominator. The confusion matrix supplies every count.
+outcome_plot <- function(row) {
+  attempts <- row$tp + row$fp
+  purchases <- row$tp + row$fn
+  sessions <- row$tp + row$fp + row$tn + row$fn
+  counts <- c(row$tn + row$tp, row$tp, row$tp)
+  totals <- c(sessions, attempts, purchases)
+  labels <- data.frame(
+    label = c("Accuracy", "Precision", "Recall"),
+    action = c("sessions classified correctly", "predicted purchases confirmed", "purchases detected"),
+    y = 3:1, percent = 100 * counts / totals,
+    detail = paste(comma(counts), "of", comma(totals)),
+    colour = c("#284764", "#087D76", "#B44926")
+  )
+
+  ggplot(labels) +
+    geom_rect(aes(xmin = 0, xmax = 100, ymin = y - .115, ymax = y + .115),
+              fill = "#E3EBEF") +
+    geom_rect(aes(xmin = 0, xmax = percent, ymin = y - .115, ymax = y + .115,
+                  fill = colour)) +
+    geom_text(aes(x = -59, y = y + .12, label = label), hjust = 0,
+              size = 5.3, fontface = "bold", colour = "#162F45") +
+    geom_text(aes(x = -59, y = y - .18, label = action), hjust = 0,
+              colour = "#485E70", size = 3.95) +
+    geom_text(aes(x = 0, y = y + .27, label = detail), hjust = 0,
+              size = 4.2, colour = "#344D61") +
+    geom_text(aes(x = 123, y = y, label = sprintf("%.1f%%", percent), colour = colour),
+              hjust = 1, size = 6.5, fontface = "bold") +
+    scale_fill_identity() + scale_colour_identity() +
+    coord_cartesian(xlim = c(-60, 124), ylim = c(.58, 3.58), expand = FALSE) +
+    labs(title = "How many purchases did elastic net detect?",
+         subtitle = paste(comma(sessions), "test sessions    /    50% probability threshold"),
+         caption = paste("Of", comma(purchases), "sessions that ended in a purchase,",
+                         comma(row$fn), "were classified as non-purchases.")) +
+    theme_void(base_family = "sans") +
+    theme(plot.background = element_rect(fill = "white", colour = NA),
+          plot.margin = margin(21, 25, 19, 25),
+          plot.title = element_text(size = 19, face = "bold", colour = "#162F45"),
+          plot.subtitle = element_text(size = 12, colour = "#485E70", margin = margin(6, 0, 18, 0)),
+          plot.caption = element_text(size = 11.5, hjust = 0, colour = "#344D61",
+                                      margin = margin(12, 0, 0, 0)))
+}
+
+
+p <- outcome_plot(elastic)
+ggsave("purchase_outcomes.png", p, width = 10.5, height = 5.2, dpi = 160, bg = "white")
+p
+```
+
+The fitted models disagreed on **`r sum(logistic_pred != elastic_pred)` of `r comma(nrow(testing))` sessions**. Both detected the same `r elastic$tp` purchases. Elastic net flagged `r elastic$fp` non-purchasing sessions as purchases, compared with `r logit$fp` for ordinary logistic regression. This small difference offers little reason to prefer the tuned model on predictive performance alone.
+
+## 4. Inspect the coefficients
+
+```{r inspect-coefficients}
+beta <- as.matrix(coef(elastic_model$finalModel, s = best$lambda))
+x <- model.matrix(Revenue ~ ., data = training)[, -1, drop = FALSE]
+stopifnot(setequal(rownames(beta)[-1], colnames(x)))
+coefs <- beta[colnames(x), 1]
+importance <- caret::varImp(elastic_model, scale = FALSE)$importance
+term_table <- data.frame(
+  term = names(coefs), coefficient = unname(coefs),
+  coefficient_x_sd = unname(coefs * apply(x, 2, sd)),
+  magnitude = importance[names(coefs), "Overall"]
+)
+term_table <- term_table[order(-abs(term_table$coefficient_x_sd)), ]
+zero_terms <- term_table$term[term_table$coefficient == 0]
+```
+
+Elastic net set `r length(zero_terms)` of the `r ncol(x)` predictor coefficients to zero. The model has more coefficients than raw predictors because categorical variables expand into indicator columns.
+
+The original importance measure is based on absolute coefficients. To compare terms measured in different units, the table ranks them by the absolute coefficient multiplied by the training standard deviation of that term. The displayed values retain their signs. The ranking describes the fitted model and does not imply causation.
+
+```{r coefficient-table, echo=FALSE}
+knitr::kable(head(term_table[,1:3], 5), digits = 4,
+             col.names = c("Encoded term", "Coefficient", "Coefficient × SD"),
+             row.names = FALSE, align = "lrr")
+```
+
+## 5. Check whether the inputs are available in time
+
+**Additional portfolio analysis.** UCI describes `PageValues` as a page metric linked to completed transactions. To assess dependence on this feature, I refitted the ordinary logistic regression without it, leaving the sample and decision threshold unchanged.
+
+```{r input-sensitivity}
+reduced <- glm(Revenue ~ . - PageValues, data = training, family = binomial())
+without_page <- score("Logistic without PageValues",
+                      predict_purchase(reduced, testing), truth)
+results <- rbind(comparison, without_page)
+results$analysis <- c(rep("assignment", 3), "additional_check")
+write.csv(results, "model_results.csv", row.names = FALSE, na = "")
+```
+
+```{r sensitivity-table, echo=FALSE}
+show_performance(rbind(logit, without_page))
+```
+
+Without `PageValues`, the logistic model detected **`r without_page$tp` of `r sum(truth=="TRUE")` purchases**, down from `r logit$tp`. This shows reliance on the field. It does not establish that a purchase outcome leaked into the inputs.
+
+## Decision for a marketing team
+
+These results describe completed sessions. Before using the model during a visit, I would fix a scoring time and rebuild the predictors using only information available by that time. I would then use validation data to compare the cost of missed purchases with the cost of unnecessary offers. A separate experiment would be needed to measure whether an offer actually changes a shopper’s decision.
+
+## Data and reproducibility
+
+C. Sakar and Y. Kastro (2018). [Online Shoppers Purchasing Intention Dataset](https://doi.org/10.24432/C5F88Q). UCI Machine Learning Repository. [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The included CSV is unchanged. The code removes duplicates, groups categories and reconstructs the assignment split in memory.
+
+The prepared data reproduce the saved training and test sets within numerical precision. The portfolio version adds precision, F1, a comparison of the two models’ decisions and the check excluding `PageValues`.
+
+```{r software, echo=FALSE}
+packages <- c("caret", "glmnet", "ggplot2", "rmarkdown", "knitr")
+versions <- vapply(packages, function(p) as.character(packageVersion(p)), character(1))
+```
+
+Rendered with R `r as.character(getRversion())` and `r paste(paste(names(versions), versions), collapse=", ")`.
+
+<style>
+body{max-width:870px;padding:36px 6% 64px;margin:auto;font:17px/1.62 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:#233F53;background:#fff}
+body:before{content:"";display:block;width:78px;height:5px;background:#087D76;margin:0 0 23px}
+h1,h2,h3,h4{color:#162F45;line-height:1.18}
+h1.title{font-size:clamp(30px,5vw,43px);max-width:780px;letter-spacing:-1.2px;margin:0 0 10px}
+h3.subtitle,h4.author{font-size:16px;font-weight:500;color:#476376;margin:5px 0}
+h4.author{font-weight:650;color:#087970;margin-bottom:28px}
+h2{font-size:24px;border-top:1px solid #D5E1E6;padding-top:22px;margin:36px 0 10px;letter-spacing:-.35px}
+a{color:#006D68;text-underline-offset:3px}
+pre,code{font:14px/1.55 ui-monospace,Menlo,Consolas,monospace}
+code{background:#EFF5F6;padding:2px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{padding:12px 16px;overflow-x:auto;background:#F3F7F8;border-radius:7px}
+pre code{padding:0;background:none;white-space:pre}
+details{margin:10px 0 18px}
+summary{font-size:14px;cursor:pointer;color:#006D68;font-weight:650}
+table{width:100%;border-collapse:collapse;font-size:15px;line-height:1.35;margin:20px 0}
+td,th{border-bottom:1px solid #DDE7E9;padding:11px 10px;font-variant-numeric:tabular-nums}
+th{background:#E9F1F3;color:#193C50}
+tr:nth-child(even) td{background:#F8FAFB}
+img{display:block;max-width:100%;height:auto;margin:16px auto}
+@media(max-width:670px){table{display:block;overflow-x:auto}body{font-size:16px}td,th{padding:8px 6px}h2{font-size:21px}}
+@media print{details{display:none}img,table{break-inside:avoid}h2{break-after:avoid}}
+</style>
+
